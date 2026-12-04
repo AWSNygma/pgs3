@@ -134,4 +134,30 @@ proxy in PUTs and $0.29/hour in GETs, before storage. Most GETs are freshness pr
 - Not supported: `INSERT ... RETURNING`, `ON CONFLICT`, `UNION`, window functions, COPY,
   foreign key enforcement, CHECK constraints, varchar length enforcement, TLS.
 - Auth is a single shared cleartext password (no TLS): fine for a test rig, not for a network.
-- Not yet run against real S3 across two AZs; latency there will differ from the simulation.
+
+## AWS test (us-east-1, real S3, two AZs)
+
+`scripts/aws-up.sh` builds: a private bucket (public access blocked), an IAM role limited
+to that bucket plus SSM, a dedicated VPC with one subnet in us-east-1a (use1-az4) and one in
+us-east-1b (use1-az6), no internet gateway (the account has VPC Block Public Access set to
+block-ingress), an S3 gateway endpoint, SSM interface endpoints, and one t4g.medium
+(Amazon Linux 2023, arm64) per AZ running the proxy under systemd. Port 5433 is open only
+within the proxies' security group. `scripts/aws-down.sh` removes all of it, bucket included.
+
+The workload ran on the AZ-a instance against both proxies (8 JDBC threads, 60 s):
+
+| | Run 1 | Run 2 (proxy B `kill -9` at ~40 s) |
+|---|---|---|
+| Verification on both proxies | PASS | PASS (4 in-doubt txns from the killed connections) |
+| create-issue txn p50 / p95 | 245 / 445 ms | 228 / 390 ms |
+| add comment (autocommit insert) p50 | 78 ms | 73 ms |
+| read by id / search / join p50 | 35 / 33 / 36 ms | 34 / 30 / 33 ms |
+| issue creates/s (both proxies) | 9.6 | 8.6 |
+| S3 latency from the proxies (avg) | | PUT 31.7 ms, GET 12.3 ms, LIST 41.2 ms |
+| Proxy B recovery | | restarted by systemd, loaded checkpoint 500, replayed 266 commits in 0.46 s |
+
+20 concurrent conditional PUTs to one key on real S3: 1 succeeded, 19 got PreconditionFailed.
+
+Reads cost about three S3 GET round trips per statement (freshness probe), and a commit
+costs a PUT plus a probe. That is the floor for this design: tens of milliseconds per
+statement, versus well under 1 ms for Postgres in the same AZ.

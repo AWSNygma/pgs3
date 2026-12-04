@@ -25,6 +25,9 @@ pub struct Counters {
     pub list: AtomicU64,
     pub bytes_out: AtomicU64,
     pub bytes_in: AtomicU64,
+    pub put_us: AtomicU64,
+    pub get_us: AtomicU64,
+    pub list_us: AtomicU64,
 }
 
 pub struct ObjStore {
@@ -73,7 +76,7 @@ impl ObjStore {
     /// PUT with `If-None-Match: *`. This is the only primitive used for commits.
     pub async fn put_if_absent(&self, key: &str, body: Vec<u8>) -> Result<PutOutcome> {
         self.delay().await;
-        let _t = Slow::new("put_if_absent", key);
+        let _t = Slow::new("put_if_absent", key, &self.counters.put_us);
         self.counters.put.fetch_add(1, Ordering::Relaxed);
         self.counters.bytes_out.fetch_add(body.len() as u64, Ordering::Relaxed);
         let res = self
@@ -122,7 +125,7 @@ impl ObjStore {
 
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.delay().await;
-        let _t = Slow::new("get", key);
+        let _t = Slow::new("get", key, &self.counters.get_us);
         self.counters.get.fetch_add(1, Ordering::Relaxed);
         let res = self
             .client
@@ -155,7 +158,7 @@ impl ObjStore {
         let mut token: Option<String> = None;
         loop {
             self.delay().await;
-            let _t = Slow::new("list", dir);
+            let _t = Slow::new("list", dir, &self.counters.list_us);
             self.counters.list.fetch_add(1, Ordering::Relaxed);
             let mut req = self.client.list_objects_v2().bucket(&self.bucket).prefix(&full_dir);
             if let Some(t) = &token {
@@ -182,17 +185,19 @@ impl ObjStore {
 struct Slow<'a> {
     op: &'static str,
     key: &'a str,
+    total: &'a AtomicU64,
     start: std::time::Instant,
 }
 
 impl<'a> Slow<'a> {
-    fn new(op: &'static str, key: &'a str) -> Self {
-        Self { op, key, start: std::time::Instant::now() }
+    fn new(op: &'static str, key: &'a str, total: &'a AtomicU64) -> Self {
+        Self { op, key, total, start: std::time::Instant::now() }
     }
 }
 
 impl Drop for Slow<'_> {
     fn drop(&mut self) {
+        self.total.fetch_add(self.start.elapsed().as_micros() as u64, Ordering::Relaxed);
         let ms = self.start.elapsed().as_millis();
         if ms >= 250 {
             tracing::warn!(op = self.op, key = self.key, ms, "slow S3 request");

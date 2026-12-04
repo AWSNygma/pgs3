@@ -23,6 +23,11 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
+fn avg(us: &std::sync::atomic::AtomicU64, n: &std::sync::atomic::AtomicU64) -> String {
+    let n = n.load(Ordering::Relaxed);
+    if n == 0 { "0".into() } else { format!("{:.1}", us.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0) }
+}
+
 pub fn stats_rows(e: &Engine) -> Rows {
     let s = &e.stats;
     let c = &e.store.counters;
@@ -49,6 +54,9 @@ pub fn stats_rows(e: &Engine) -> Rows {
         ("s3_put_precondition_failed", c.put_conflict.load(Ordering::Relaxed).to_string()),
         ("s3_get", c.get.load(Ordering::Relaxed).to_string()),
         ("s3_list", c.list.load(Ordering::Relaxed).to_string()),
+        ("s3_avg_put_ms", avg(&c.put_us, &c.put)),
+        ("s3_avg_get_ms", avg(&c.get_us, &c.get)),
+        ("s3_avg_list_ms", avg(&c.list_us, &c.list)),
         ("s3_bytes_out", c.bytes_out.load(Ordering::Relaxed).to_string()),
         ("s3_bytes_in", c.bytes_in.load(Ordering::Relaxed).to_string()),
     ];
