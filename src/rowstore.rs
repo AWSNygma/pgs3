@@ -826,26 +826,42 @@ impl RowStore {
             if self.store.put_cond(&txn_path(&buf.id), body, Cond::Absent).await?.is_none() {
                 return Err(CommitErr::Aborted);
             }
-            // If a write fails here, another proxy already rolled the row forward.
-            let jobs: Vec<(String, Key, Option<ColMap>, String)> = writes
-                .iter()
-                .filter(|w| w.locked)
-                .map(|w| (w.tgen.clone(), w.key.clone(), w.new.clone(), w.etag.clone().unwrap_or_default()))
-                .collect();
-            for chunk in jobs.chunks(PARALLEL) {
-                let futs = chunk.iter().map(|(g, k, v, e)| self.finish_row(g, k, v.clone(), e.clone()));
-                for r in futures::future::join_all(futs).await {
-                    r?;
-                }
+            // Committed. Anything that fails from here on is cleanup that other proxies
+            // finish (readers resolve the lock through the record), so it must not turn a
+            // committed transaction into an error for the client.
+            if let Err(e) = self.apply_multi(&buf.id, &writes).await {
+                tracing::warn!(txn = %buf.id, "post-commit apply incomplete, left for roll-forward: {e:#}");
             }
-            self.store.delete(&txn_path(&buf.id)).await?;
             self.stats.commits_multi.fetch_add(1, Ordering::Relaxed);
         }
+        if let Err(e) = self.cleanup_indexes(&writes).await {
+            tracing::warn!(txn = %buf.id, "post-commit index cleanup incomplete (stale entries are harmless): {e:#}");
+        }
+        self.stats.commit_us_total.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(())
+    }
 
-        // 3. Remove index entries and unique claims for values the rows no longer have.
+    async fn apply_multi(&self, id: &str, writes: &[&BufWrite]) -> Result<()> {
+        // If a write fails here, another proxy already rolled the row forward.
+        let jobs: Vec<(String, Key, Option<ColMap>, String)> = writes
+            .iter()
+            .filter(|w| w.locked)
+            .map(|w| (w.tgen.clone(), w.key.clone(), w.new.clone(), w.etag.clone().unwrap_or_default()))
+            .collect();
+        for chunk in jobs.chunks(PARALLEL) {
+            let futs = chunk.iter().map(|(g, k, v, e)| self.finish_row(g, k, v.clone(), e.clone()));
+            for r in futures::future::join_all(futs).await {
+                r?;
+            }
+        }
+        self.store.delete(&txn_path(id)).await
+    }
+
+    /// Remove index entries and unique claims for values the rows no longer have.
+    async fn cleanup_indexes(&self, writes: &[&BufWrite]) -> Result<()> {
         let mut dels = Vec::new();
         let mut uniq = Vec::new();
-        for w in &writes {
+        for w in writes {
             if let Some(ov) = &w.old {
                 for spec in &w.indexes {
                     let os = segs_of(spec, ov);
@@ -870,7 +886,6 @@ impl RowStore {
                 }
             }
         }
-        self.stats.commit_us_total.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(())
     }
 

@@ -113,6 +113,42 @@ docker run -d --name pgs3-jira -p 18081:8080 \
   atlassian/jira-software:latest
 ```
 
+## Results (stateless design, AWS us-east-1, real S3, proxies in two AZs)
+
+**JiraSim** (8 JDBC threads from the AZ-a host, half to each proxy, 60 s): **PASS**. Row counts,
+per-project issue counters (1..n, no gaps or duplicates) and content identical through both
+proxies; no duplicate id blocks. Writers waited on S3 row locks instead of failing: 0 client
+retries (the in-memory design needed 386 under the same load).
+
+| Operation | p50 | p95 | (in-memory design p50) |
+|---|---|---|---|
+| read issue by id | 50 ms | 64 ms | 35 ms |
+| search project, 50 rows, index | 83 ms | 122 ms | 33 ms |
+| comments join | 75 ms | 109 ms | 36 ms |
+| add comment (autocommit insert) | 89 ms | 111 ms | 78 ms |
+| create issue (5-statement transaction) | 566 ms | 2.1 s | 245 ms |
+| update issue (transaction) | 411 ms | 489 ms | 227 ms |
+
+S3 from the proxies: PUT 30 ms, GET 24 ms average.
+
+**Jira 11.3.7** on the AZ-a host through proxy A:
+
+- First boot (create ~445 tables) to plugin start: ~20 min. Setup wizard: ~1 h, mostly
+  Jira's default-data import and its two internal restarts, each of which re-reads its
+  configuration tables row by row from S3.
+- Functional suite: **27/27 passed** (users, project, issues, edit/changelog, comments,
+  transitions, worklog, links, attachments, watchers, board/sprint/rank, JQL, 10 parallel
+  creates + 10 parallel comments, delete, UI pages and comment editor). REST issue create
+  p50 8.8 s. UI: dashboard 0.9 s, issue view 11 s, issue navigator 9 s, backlog 7.6 s,
+  active sprint 4 s, project settings 4.6 s.
+- Failover: proxy A stopped, Jira restarted against proxy B in AZ b (11 min): **5/5 passed**,
+  all 29 issues, comments, edits and the active sprint present, new issues writable.
+- Proxy restart is instant: there is nothing to load.
+- Jira keeps the database URL in `dbconfig.xml`, so failing over meant editing it. In a real
+  deployment, put an internal Network Load Balancer across the proxies and give Jira its address.
+
+Storage after the Jira run: 14,707 objects, 1.8 MB.
+
 ## Results from the earlier in-memory design (main branch history)
 
 The sections below describe the first version, where each proxy kept a full in-memory copy
