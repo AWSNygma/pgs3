@@ -13,7 +13,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithLocation, Tokenizer};
 
-use crate::engine::{IndexDef, PgCol, TableMeta};
+use crate::rowstore::{IndexDef, PgCol, TableMeta};
 
 const DIALECT: PostgreSqlDialect = PostgreSqlDialect {};
 
@@ -321,16 +321,14 @@ pub fn rewrite_create_table(ct: &mut CreateTable) -> Result<(TableMeta, Vec<Stri
 
     // Single-column PK becomes GlueSQL's native primary key (fast point lookups).
     // Unique constraints are enforced by the engine at commit time, across proxies.
+    // SERIAL primary keys qualify too: the proxy fills them in before GlueSQL runs.
     if let Some(pk) = &single_pk {
         if let Some(col) = ct.columns.iter_mut().find(|c| &ident_str(&c.name) == pk) {
-            let serial = meta.pg_cols.get(pk).map(|p| p.serial_seq.is_some()).unwrap_or(false);
-            if !serial {
-                col.options.retain(|o| !matches!(o.option, ColumnOption::NotNull | ColumnOption::Null));
-                col.options.push(ColumnOptionDef {
-                    name: None,
-                    option: ColumnOption::Unique { is_primary: true, characteristics: None },
-                });
-            }
+            col.options.retain(|o| !matches!(o.option, ColumnOption::NotNull | ColumnOption::Null));
+            col.options.push(ColumnOptionDef {
+                name: None,
+                option: ColumnOption::Unique { is_primary: true, characteristics: None },
+            });
         }
     }
     Ok((meta, seqs))

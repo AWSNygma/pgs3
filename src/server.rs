@@ -29,12 +29,12 @@ use postgres_types::FromSql;
 use rust_decimal::Decimal;
 
 use crate::catalog::Rows;
-use crate::engine::Engine;
+use crate::rowstore::RowStore;
 use crate::session::{Output, PgErr, Session};
 use crate::sql::{self, Param};
 
 pub struct Shared {
-    pub engine: Arc<Engine>,
+    pub rs: Arc<RowStore>,
     pub password: String,
 }
 
@@ -102,7 +102,7 @@ impl Conn {
             let md = client.metadata();
             let user = md.get("user").cloned().unwrap_or_default();
             let db = md.get("database").cloned().unwrap_or_else(|| user.clone());
-            *g = Some(Session::new(self.shared.engine.clone(), db, user));
+            *g = Some(Session::new(self.shared.rs.clone(), db, user));
         }
         g
     }
@@ -369,7 +369,7 @@ fn decode_params(portal: &Portal<Prepared>) -> Result<Vec<Param>, PgErr> {
 }
 
 fn returns_rows(sql: &str) -> bool {
-    if crate::catalog::try_answer(sql, &Default::default(), "", "").is_some() {
+    if crate::catalog::try_answer(sql, &crate::catalog::CatalogView::default(), "", "").is_some() {
         return true;
     }
     use sqlparser::ast::Statement as S;

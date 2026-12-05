@@ -1,69 +1,88 @@
-# pgs3: a Postgres-wire proxy that stores tables in S3
+# pgs3: a stateless Postgres-wire proxy that stores tables in S3
 
-Applications connect with a normal Postgres driver. The proxy runs the SQL itself
-(GlueSQL engine) and keeps all durable state in one S3 bucket. Any number of proxies, in
-any AZ, can share the bucket; S3 conditional writes keep them from overwriting each other.
+Applications connect with a normal Postgres driver. The proxy parses and runs the SQL
+(GlueSQL engine), but holds no database: every statement reads the rows it needs from S3
+and writes changes back to S3 with conditional writes. Any number of proxies, in any AZ,
+can serve the same bucket, and any proxy can be killed at any time.
 
-This is an experiment. It is meant to show how far the idea goes, not to replace Postgres.
+This is an experiment, not a replacement for Postgres.
 
-## Layout
+## What is in S3
 
 ```
-app (JDBC) ──► proxy A (AZ1) ──┐
-app (JDBC) ──► proxy B (AZ2) ──┴──► s3://bucket/<prefix>/
-                                      log/00000000000000000042.json      one object per commit
-                                      checkpoints/<v>/<table>.json       full tables as of version v
-                                      checkpoints/<v>/_manifest.json     written last (If-None-Match)
-                                      checkpoints/_latest.json           hint for fast startup
+s3://bucket/<prefix>/
+  catalog/tables/<table>.json          columns, Postgres types, indexes, generation id
+  catalog/indexes/<index>.json         index -> table
+  catalog/seqs/<sequence>.json         sequence value (compare-and-swap on nextval)
+  data/<gen>/r/<row key>               one object per row: {"k":key,"v":{colid:value},"lock":...}
+  data/<gen>/i/<index>/<v1>/.../<key>  secondary index entry (empty object)
+  data/<gen>/u/<index>/<v1>/...        unique-value claim {"k":key}
+  txns/<id>.json                       commit record of a multi-row transaction (deleted after use)
 ```
+
+Rows are stored by stable column id, so `ADD/DROP/RENAME COLUMN` never rewrite rows.
+`TRUNCATE` and `DROP`+`CREATE` switch to a new generation id instead of deleting objects.
 
 | File | Role |
 |---|---|
 | `src/server.rs` | Postgres wire protocol (pgwire): auth, simple + extended query, type encoding |
-| `src/session.rs` | Transactions, savepoints, autocommit retry, DDL, sequences, FOR UPDATE |
+| `src/session.rs` | Transactions, the lock-and-retry loop for writes, RETURNING, FOR UPDATE |
+| `src/rowstore.rs` | S3 layout, row reads, row locks, commit/rollback protocol, unique claims |
+| `src/storage.rs` | GlueSQL storage for one statement (reads S3, keeps per-statement scratch only) |
+| `src/planner.rs` | Turns WHERE/JOIN equalities into primary-key GETs or index LISTs |
+| `src/ddl.rs` | CREATE/ALTER/DROP applied to table definitions in S3 with compare-and-swap |
 | `src/sql.rs` | Postgres → GlueSQL rewriting (case folding, `public.`, types, params, joins) |
-| `src/catalog.rs` | Answers pgjdbc `DatabaseMetaData` catalog queries from our metadata |
-| `src/engine.rs` | Commit log, conflict detection, group commit, refresh, checkpoints |
-| `src/storage.rs` | GlueSQL storage adapter over an in-memory snapshot |
-| `src/objstore.rs` | S3 calls (conditional PUT, GET, LIST), request counters |
+| `src/catalog.rs` | Answers pgjdbc `DatabaseMetaData` catalog queries from S3 table definitions |
+| `src/objstore.rs` | S3 calls: conditional PUT (If-None-Match / If-Match), GET with ETag, LIST, DELETE |
 
-## How collisions are avoided
+## What a proxy keeps in memory
 
-1. Each proxy holds the database in memory as an immutable snapshot at log version *V*.
-2. A transaction runs against the snapshot and records its writes (row puts/deletes,
-   schema changes, sequence moves).
-3. On COMMIT, the proxy's single committer task takes every transaction waiting at that
-   moment and writes them as one object, `log/(V+1)`, using `PUT` with `If-None-Match: *`.
-   S3 accepts exactly one writer per version, across all proxies and AZs.
-4. If the PUT is rejected (412/409), another proxy won version V+1. The committer reads
-   the new entries and checks each waiting transaction:
-   - If no newer commit wrote a row it wrote, and unique constraints still hold, it
-     retries at the new head (a "rebase").
-   - Otherwise that transaction fails with SQLSTATE `40001` and the rest proceed.
-5. Unique constraints (PK, `UNIQUE`, `CREATE UNIQUE INDEX`, composite PKs) are re-checked
-   against the newest state at commit, so two proxies can't insert the same key.
-6. Each LogEntry carries a batch id. If a PUT succeeded but its response was lost, the
-   retry's 412 is recognised as our own write, not a conflict.
+Nothing between statements. During a statement it holds the rows that statement read.
+During an explicit transaction it holds that transaction's uncommitted writes, the same
+thing a Postgres backend holds for its session; the transaction's row locks are in S3.
+If a proxy dies, its open transactions are lost (as with a Postgres crash) and their row
+locks expire; other proxies clean them up.
 
-Reads: before each statement (autocommit) or transaction statement (READ COMMITTED), the
-proxy fetches any newer log entries. It probes `GET log/V+1..V+4` in parallel; a 404 shows
-the proxy is current. So a commit acknowledged on proxy A is visible to the next statement
-on proxy B, because S3 is strongly consistent within a region and both AZs see the same
-bucket. (S3 Express One Zone would not work for this: it is single-AZ.)
+## How concurrent writers on different proxies are kept apart
 
-## Isolation compared with Postgres
+- **Reads** never wait. A row object always carries its last committed value.
+- **Row locks**: a writer rewrites the row object with a `lock` field, conditional on the
+  ETag it read (`If-Match`), or on absence for a new row (`If-None-Match`). A second writer
+  on any proxy finds the lock and waits until it clears (like a Postgres row lock), then
+  re-runs its statement on the new data (Postgres READ COMMITTED behaviour).
+- **Lost updates are impossible**: a lock is only granted if the row still has the ETag the
+  statement read, so a value computed from stale data is never written.
+- **Single-row autocommit statements** skip the lock: the final PUT is conditional on the
+  ETag read; if it fails, the statement re-runs.
+- **Multi-row transactions** commit by creating `txns/<id>.json` with `If-None-Match`.
+  That one PUT makes all the rows visible together: readers that meet a row locked by a
+  committed transaction take the new value from the record. The proxy then rewrites the
+  rows without the lock and deletes the record.
+- **Crashed proxies**: locks carry a lease (`PGS3_LOCK_LEASE_MS`, 60 s). A writer that meets
+  an expired lock creates the holder's `txns/<id>.json` as "aborted". Commit and abort race
+  on the same key, so exactly one wins; the row is then rolled forward or back.
+- **Unique indexes** are enforced by claim objects created with `If-None-Match`, so two
+  proxies can't insert the same unique value.
+- **Deadlocks** end with SQLSTATE 40P01 after `PGS3_LOCK_WAIT_MS` (20 s).
 
-| | Postgres (default READ COMMITTED) | pgs3 |
-|---|---|---|
-| Autocommit `UPDATE t SET n=n+1` racing on one row | second waits, then applies | second gets a conflict internally, re-runs on fresh data automatically: same result |
-| Explicit transaction, two writers on one row | second blocks until first commits | second gets `40001` at its next statement or COMMIT; the app must retry |
-| `SELECT ... FOR UPDATE` | row lock, others block | rows join the write set; a concurrent writer of those rows loses with `40001` |
-| Reads inside a transaction | latest committed per statement | same (rebased per statement); `SET ... ISOLATION LEVEL REPEATABLE READ` gives a snapshot at BEGIN |
-| `nextval()` | non-transactional, gaps allowed | same; each proxy reserves blocks of 100 via the log |
+## Reads and indexes
 
-The one material difference: **no blocking across proxies.** Contended explicit transactions
-fail and must be retried, as under Postgres SERIALIZABLE. Jira's own code does not retry
-these everywhere, so hot rows (project counters, SEQUENCE_VALUE_ITEM) are where it would hurt.
+The planner looks at top-level `AND` equalities and `IN` lists in `WHERE` and `JOIN ... ON`
+(with transitivity, so `A.issueid = 5 AND A.issueid = I.ID` finds `I.ID = 5`). A bound
+primary key becomes a GET per value; a bound prefix of a declared index becomes a LIST of
+that index prefix plus a GET per matching row. Otherwise the table is listed and every row
+fetched. The full WHERE is always re-evaluated, so stale index entries are harmless.
+
+## Differences from Postgres
+
+- DDL takes effect immediately; it is not part of the surrounding transaction.
+- A statement that reads many rows can see another transaction's commit land part-way
+  through (per-row, not per-statement, snapshot).
+- `SET TRANSACTION ISOLATION LEVEL` is accepted but everything runs as READ COMMITTED.
+- `ORDER BY ... NULLS FIRST/LAST` is accepted and ignored.
+- Unsupported: `ON CONFLICT`, `UNION`, window functions other than `count(*) over ()`,
+  COPY, foreign key and CHECK enforcement, varchar length enforcement, TLS.
+- `CREATE INDEX` on a table that other sessions are writing at that moment can miss rows.
 
 ## Running locally
 
@@ -83,9 +102,7 @@ docker run --rm -it -e PGPASSWORD=devpass postgres:15 psql -h host.docker.intern
 
 Configuration (environment): `PGS3_BUCKET`, `PGS3_PREFIX`, `PGS3_PASSWORD` (required;
 clients log in with it), `PGS3_LISTEN`, `PGS3_PROXY_ID`, `PGS3_S3_ENDPOINT` (omit for real
-S3), `PGS3_CHECKPOINT_EVERY` (500), `PGS3_ISOLATION` (`read_committed` | `repeatable_read`),
-`PGS3_PROBE_WINDOW` (4; 0 = use LIST), `PGS3_FRESHNESS_MS` (0 = strict cross-proxy freshness),
-`PGS3_SIM_LATENCY_MS`. Standard AWS credential env/profile settings apply.
+S3), `PGS3_LOCK_LEASE_MS` (60000), `PGS3_LOCK_WAIT_MS` (20000), `PGS3_SIM_LATENCY_MS`. Standard AWS credential env/profile settings apply.
 
 Real Jira against the proxy:
 
@@ -96,7 +113,12 @@ docker run -d --name pgs3-jira -p 18081:8080 \
   atlassian/jira-software:latest
 ```
 
-## Test results (laptop, SeaweedFS, 2 proxies, 8 JDBC threads)
+## Results from the earlier in-memory design (main branch history)
+
+The sections below describe the first version, where each proxy kept a full in-memory copy
+of the database. They are kept for comparison.
+
+### Test results (laptop, SeaweedFS, 2 proxies, 8 JDBC threads)
 
 `harness/JiraSim.java` creates Jira's real DDL for the tables involved, runs the
 `DatabaseMetaData` checks Jira's entity engine runs at startup, then mixes: create issue

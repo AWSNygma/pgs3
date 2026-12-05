@@ -1976,6 +1976,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "sqlparser",
  "thiserror 2.0.21",
  "tokio",

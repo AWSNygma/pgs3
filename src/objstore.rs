@@ -25,6 +25,7 @@ pub struct Counters {
     pub list: AtomicU64,
     pub bytes_out: AtomicU64,
     pub bytes_in: AtomicU64,
+    pub delete: AtomicU64,
     pub put_us: AtomicU64,
     pub get_us: AtomicU64,
     pub list_us: AtomicU64,
@@ -167,6 +168,117 @@ impl ObjStore {
                 req = req.start_after(self.full(sa));
             }
             let resp = req.send().await.with_context(|| format!("list {dir}"))?;
+            for obj in resp.contents() {
+                if let Some(k) = obj.key() {
+                    out.push(k[strip..].to_owned());
+                }
+            }
+            match resp.next_continuation_token() {
+                Some(t) if resp.is_truncated() == Some(true) => token = Some(t.to_owned()),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Write precondition for `put_cond`.
+#[derive(Debug, Clone)]
+pub enum Cond {
+    /// Only if the key does not exist.
+    Absent,
+    /// Only if the object's current ETag equals this one.
+    Etag(String),
+}
+
+impl ObjStore {
+    /// GET returning the body and its ETag (the version token for `Cond::Etag`).
+    pub async fn get_versioned(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
+        self.delay().await;
+        let _t = Slow::new("get", key, &self.counters.get_us);
+        self.counters.get.fetch_add(1, Ordering::Relaxed);
+        match self.client.get_object().bucket(&self.bucket).key(self.full(key)).send().await {
+            Ok(out) => {
+                let etag = out.e_tag().unwrap_or_default().to_owned();
+                let bytes = out.body.collect().await.context("read body")?.into_bytes().to_vec();
+                self.counters.bytes_in.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                Ok(Some((bytes, etag)))
+            }
+            Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("get {key}"))),
+        }
+    }
+
+    /// Conditional PUT. Returns the new ETag, or None if the precondition failed
+    /// (another writer got there first).
+    pub async fn put_cond(&self, key: &str, body: Vec<u8>, cond: Cond) -> Result<Option<String>> {
+        self.delay().await;
+        let _t = Slow::new("put_cond", key, &self.counters.put_us);
+        self.counters.put.fetch_add(1, Ordering::Relaxed);
+        self.counters.bytes_out.fetch_add(body.len() as u64, Ordering::Relaxed);
+        let mut req = self.client.put_object().bucket(&self.bucket).key(self.full(key)).body(ByteStream::from(body));
+        req = match &cond {
+            Cond::Absent => req.if_none_match("*"),
+            Cond::Etag(e) => req.if_match(e),
+        };
+        match req.send().await {
+            Ok(out) => Ok(Some(out.e_tag().unwrap_or_default().to_owned())),
+            Err(e) => match e.raw_response().map(|r| r.status().as_u16()) {
+                Some(412) | Some(409) | Some(404) => {
+                    self.counters.put_conflict.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                }
+                _ => Err(anyhow::Error::new(e).context(format!("put_cond {key}"))),
+            },
+        }
+    }
+
+    /// Unconditional PUT returning the ETag.
+    pub async fn put_etag(&self, key: &str, body: Vec<u8>) -> Result<String> {
+        self.delay().await;
+        let _t = Slow::new("put", key, &self.counters.put_us);
+        self.counters.put.fetch_add(1, Ordering::Relaxed);
+        self.counters.bytes_out.fetch_add(body.len() as u64, Ordering::Relaxed);
+        let out = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(self.full(key))
+            .body(ByteStream::from(body))
+            .send()
+            .await
+            .with_context(|| format!("put {key}"))?;
+        Ok(out.e_tag().unwrap_or_default().to_owned())
+    }
+
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        self.delay().await;
+        self.counters.delete.fetch_add(1, Ordering::Relaxed);
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(self.full(key))
+            .send()
+            .await
+            .with_context(|| format!("delete {key}"))?;
+        Ok(())
+    }
+
+    /// All keys under `prefix` (relative to the store prefix), in key order.
+    pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let full = self.full(prefix);
+        let strip = if self.prefix.is_empty() { 0 } else { self.prefix.len() + 1 };
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            self.delay().await;
+            let _t = Slow::new("list", prefix, &self.counters.list_us);
+            self.counters.list.fetch_add(1, Ordering::Relaxed);
+            let mut req = self.client.list_objects_v2().bucket(&self.bucket).prefix(&full);
+            if let Some(t) = &token {
+                req = req.continuation_token(t);
+            }
+            let resp = req.send().await.with_context(|| format!("list {prefix}"))?;
             for obj in resp.contents() {
                 if let Some(k) = obj.key() {
                     out.push(k[strip..].to_owned());

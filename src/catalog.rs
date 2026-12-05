@@ -9,7 +9,42 @@ use gluesql_core::data::Value;
 use pgwire::api::Type;
 use regex::Regex;
 
-use crate::engine::{DbState, PgCol, TableState};
+use std::collections::BTreeMap;
+
+use crate::rowstore::{PgCol, TableDef};
+
+/// Table definitions (read from S3 for this one query) that a catalog query reports on.
+#[derive(Default)]
+pub struct CatalogView {
+    pub tables: BTreeMap<String, TableDef>,
+    pub seqs: Vec<String>,
+}
+
+/// Which table definitions a catalog query needs, so the session fetches only those.
+pub enum Wanted {
+    Exact(String),
+    Like(String),
+    All,
+}
+
+pub fn wanted(sql: &str) -> Wanted {
+    for alias in ["ct", "fkc", "pkc"] {
+        if let Some(t) = capture(sql, &format!(r"{alias}\.relname = '((?:[^']|'')*)'")) {
+            return Wanted::Exact(t);
+        }
+    }
+    if let Some(t) = capture(sql, r"(?is)^\s*select\s+reltuples\b.*\brelname\s*=\s*'((?:[^']|'')*)'") {
+        return Wanted::Exact(t);
+    }
+    if let Some(p) = capture(sql, r"c\.relname LIKE '((?:[^']|'')*)'") {
+        return Wanted::Like(p);
+    }
+    Wanted::All
+}
+
+pub fn like_match(pattern: &str, name: &str) -> bool {
+    like(pattern, name)
+}
 
 pub struct Rows {
     pub cols: Vec<(String, Type)>,
@@ -93,8 +128,8 @@ fn schema_ok(sql: &str, re: &str) -> bool {
     }
 }
 
-fn col_info(t: &TableState) -> Vec<(String, PgCol, bool)> {
-    let defs = t.schema.column_defs.clone().unwrap_or_default();
+fn col_info(t: &TableDef) -> Vec<(String, PgCol, bool)> {
+    let defs = t.columns().to_vec();
     defs.iter()
         .map(|d| {
             let pc = t.meta.pg_cols.get(&d.name).cloned().unwrap_or_else(|| PgCol {
@@ -113,7 +148,7 @@ fn cols(spec: &[(&str, Type)]) -> Vec<(String, Type)> {
     spec.iter().map(|(n, t)| (n.to_string(), t.clone())).collect()
 }
 
-fn get_tables(sql: &str, st: &DbState) -> Rows {
+fn get_tables(sql: &str, st: &CatalogView) -> Rows {
     let name_pat = capture(sql, r"c\.relname LIKE '((?:[^']|'')*)'");
     // pgjdbc only adds relkind filters when the caller passes table types.
     let unfiltered = !sql.contains("c.relkind =");
@@ -128,7 +163,7 @@ fn get_tables(sql: &str, st: &DbState) -> Rows {
             }
         };
         if want_seqs {
-            for name in st.seqs.keys() {
+            for name in st.seqs.iter() {
                 push(name, "SEQUENCE");
             }
         }
@@ -163,7 +198,7 @@ fn get_tables(sql: &str, st: &DbState) -> Rows {
     }
 }
 
-fn get_columns(sql: &str, st: &DbState) -> Rows {
+fn get_columns(sql: &str, st: &CatalogView) -> Rows {
     let table_pat = capture(sql, r"c\.relname LIKE '((?:[^']|'')*)'");
     let col_pat = capture(sql, r"attname LIKE '((?:[^']|'')*)'");
     let mut rows = Vec::new();
@@ -222,7 +257,7 @@ fn exact_table(sql: &str, alias: &str) -> Option<String> {
     capture(sql, &format!(r"{}\.relname = '((?:[^']|'')*)'", regex::escape(alias)))
 }
 
-fn get_primary_keys(sql: &str, st: &DbState) -> Rows {
+fn get_primary_keys(sql: &str, st: &CatalogView) -> Rows {
     let table = exact_table(sql, "ct");
     let mut rows = Vec::new();
     for (tname, t) in st.tables.iter() {
@@ -248,7 +283,7 @@ fn get_primary_keys(sql: &str, st: &DbState) -> Rows {
     }
 }
 
-fn get_index_info(sql: &str, st: &DbState) -> Rows {
+fn get_index_info(sql: &str, st: &CatalogView) -> Rows {
     let table = exact_table(sql, "ct");
     let unique_only = sql.contains("AND i.indisunique");
     let mut rows = Vec::new();
@@ -271,7 +306,7 @@ fn get_index_info(sql: &str, st: &DbState) -> Rows {
                     Value::I32(i as i32 + 1),
                     s(c),
                     s("A"),
-                    Value::F32(t.rows.len() as f32),
+                    Value::F32(0.0),
                     Value::I32(0),
                     Value::Null,
                 ]);
@@ -350,7 +385,7 @@ fn one(col: &str, ty: Type, v: Value) -> Rows {
 static SIMPLE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
 
 /// Recognise catalog/introspection queries. Returns None for ordinary SQL.
-pub fn try_answer(sql: &str, st: &DbState, db: &str, user: &str) -> Option<Result<Rows, String>> {
+pub fn try_answer(sql: &str, st: &CatalogView, db: &str, user: &str) -> Option<Result<Rows, String>> {
     try_answer_params(sql, &[], st, db, user)
 }
 
@@ -390,7 +425,7 @@ fn pg_type_lookup(sql: &str, params: &[Option<String>]) -> Rows {
     Rows { cols, rows }
 }
 
-pub fn try_answer_params(sql: &str, params: &[Option<String>], st: &DbState, db: &str, user: &str) -> Option<Result<Rows, String>> {
+pub fn try_answer_params(sql: &str, params: &[Option<String>], st: &CatalogView, db: &str, user: &str) -> Option<Result<Rows, String>> {
     let simple = SIMPLE.get_or_init(|| {
         [
             (r"(?is)^\s*select\s+(pg_catalog\.)?version\s*\(\s*\)\s*;?\s*$", "version"),
@@ -429,8 +464,8 @@ pub fn try_answer_params(sql: &str, params: &[Option<String>], st: &DbState, db:
         return None;
     }
     if let Some(rel) = capture(sql, r"(?i)select\s+reltuples\s+from\s+pg_catalog\.pg_class\s+where\s+relname\s*=\s*'([^']*)'") {
-        let n = st.tables.get(&rel).map(|t| t.rows.len() as f32).unwrap_or(0.0);
-        return Some(Ok(one("reltuples", Type::FLOAT4, Value::F32(n))));
+        let _ = rel;
+        return Some(Ok(one("reltuples", Type::FLOAT4, Value::F32(0.0))));
     }
     if lower.contains("collation_name") && lower.contains("information_schema.columns") {
         return Some(Ok(one("collation_name", Type::TEXT, s("DEFAULT"))));
