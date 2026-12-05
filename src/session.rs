@@ -15,7 +15,7 @@ use sqlparser::ast::{
 };
 
 use crate::catalog::{self, pg_type, Rows};
-use crate::engine::{check_unique, check_unique_applied, CommitError, DbState, Engine, IndexDef, Op};
+use crate::engine::{check_unique, check_unique_applied, write_keys, CommitError, DbState, Engine, IndexDef, LockWait, Op};
 use crate::sql::{self, object_last, Param};
 use crate::storage::TxStore;
 
@@ -33,6 +33,8 @@ impl PgErr {
 
 pub enum Output {
     Rows(Rows),
+    /// Rows from a DML statement with RETURNING; the tag is "INSERT 0", "UPDATE", "DELETE".
+    RowsTag(Rows, &'static str),
     Command { tag: String, rows: Option<usize> },
     Begin,
     End(&'static str),
@@ -90,14 +92,24 @@ pub struct Session {
     /// READ COMMITTED (Postgres default): each statement in a transaction sees the latest
     /// commits, rebased under our uncommitted writes. Otherwise snapshot at BEGIN.
     read_committed: bool,
+    /// Lock-table id of the open transaction (or of the current autocommit statement).
+    txn_id: u64,
 }
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.engine.locks.release(self.txn_id);
+    }
+}
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 
 const AUTOCOMMIT_RETRIES: u32 = 50;
 
 impl Session {
     pub fn new(engine: Arc<Engine>, db: String, user: String) -> Self {
         let read_committed = std::env::var("PGS3_ISOLATION").map(|v| v != "repeatable_read").unwrap_or(true);
-        Self { engine, db, user, tx: None, failed: false, savepoints: vec![], vars: BTreeMap::new(), stats_retries: 0, read_committed }
+        Self { engine, db, user, tx: None, failed: false, savepoints: vec![], vars: BTreeMap::new(), stats_retries: 0, read_committed, txn_id: 0 }
     }
 
     /// The state a read in this session should see.
@@ -146,6 +158,7 @@ impl Session {
                 out.push(Err(PgErr::new("08P01", e)));
                 break;
             }
+            tracing::debug!(sql = %truncate(sql), "exec");
             let r = self.exec(st).await;
             if let Err(e) = &r {
                 if e.code != "40001" && e.code != "23505" && e.code != "25P02" {
@@ -167,6 +180,7 @@ impl Session {
             S::StartTransaction { .. } => self.begin().await,
             S::Commit { .. } => self.commit().await,
             S::Rollback { savepoint: None, .. } => {
+                self.engine.locks.release(self.txn_id);
                 self.tx = None;
                 self.failed = false;
                 self.savepoints.clear();
@@ -263,6 +277,7 @@ impl Session {
             self.engine.ensure_fresh().await.map_err(storage_err)?;
         }
         self.tx = Some(TxStore::new(self.engine.snapshot()));
+        self.txn_id = self.engine.new_txn_id();
         self.failed = false;
         self.savepoints.clear();
         Ok(Output::Begin)
@@ -273,9 +288,12 @@ impl Session {
         self.savepoints.clear();
         if self.failed {
             self.failed = false;
+            self.engine.locks.release(self.txn_id);
             return Ok(Output::End("ROLLBACK"));
         }
-        self.engine.commit(tx.base_version, tx.ops).await.map_err(commit_err)?;
+        let r = self.engine.commit(tx.base_version, tx.ops).await;
+        self.engine.locks.release(self.txn_id);
+        r.map_err(commit_err)?;
         Ok(Output::End("COMMIT"))
     }
 
@@ -283,17 +301,41 @@ impl Session {
         if self.tx.is_some() && self.failed {
             return Err(aborted());
         }
-        if self.tx.is_some() && self.read_committed {
-            self.rebase_to_head().await?;
-        }
-        if let Some(tx) = self.tx.as_mut() {
-            let saved = tx.clone();
-            let r = exec_data(&self.engine, tx, &stmt, true).await;
-            if r.is_err() {
-                *tx = saved;
-                self.failed = true;
+        if self.tx.is_some() {
+            loop {
+                if self.read_committed {
+                    self.rebase_to_head().await?;
+                }
+                let tx = self.tx.as_mut().unwrap();
+                let saved = tx.clone();
+                let before = tx.ops.len();
+                let r = exec_data(&self.engine, tx, &stmt, true).await;
+                if r.is_err() {
+                    *tx = saved;
+                    self.failed = true;
+                    return r;
+                }
+                let keys = write_keys(&tx.ops[before..]);
+                match self.engine.locks.try_acquire(self.txn_id, &keys) {
+                    Ok(()) => return r,
+                    Err(holder) => {
+                        // Another transaction on this proxy holds a row we touched: undo,
+                        // wait for it to finish, then re-run on the newer data.
+                        *tx = saved;
+                        match self.engine.locks.wait_for(self.txn_id, holder, LOCK_TIMEOUT).await {
+                            LockWait::Acquired => continue,
+                            LockWait::Deadlock => {
+                                self.failed = true;
+                                return Err(PgErr::new("40P01", "deadlock detected"));
+                            }
+                            LockWait::Timeout => {
+                                self.failed = true;
+                                return Err(PgErr::new("55P03", "lock timeout waiting for row lock"));
+                            }
+                        }
+                    }
+                }
             }
-            return r;
         }
         // Autocommit: each statement is its own transaction. On a write-write conflict
         // we re-run the statement on fresh data, which is what Postgres READ COMMITTED
@@ -307,7 +349,17 @@ impl Session {
             if tx.ops.is_empty() {
                 return Ok(out);
             }
-            match self.engine.commit(tx.base_version, tx.ops).await {
+            let id = self.engine.new_txn_id();
+            if let Err(holder) = self.engine.locks.try_acquire(id, &write_keys(&tx.ops)) {
+                self.engine.locks.release(id);
+                match self.engine.locks.wait_for(id, holder, LOCK_TIMEOUT).await {
+                    LockWait::Acquired => continue,
+                    _ => return Err(PgErr::new("55P03", "lock timeout waiting for row lock")),
+                }
+            }
+            let r = self.engine.commit(tx.base_version, tx.ops).await;
+            self.engine.locks.release(id);
+            match r {
                 Ok(_) => return Ok(out),
                 Err(CommitError::Serialization(_)) if attempt < AUTOCOMMIT_RETRIES => {
                     self.stats_retries += 1;
@@ -335,6 +387,21 @@ impl Session {
         if nextval_call(&st).is_some() {
             return Ok(Some(vec![("nextval".into(), Type::INT8)]));
         }
+        let returning = match &st {
+            Statement::Insert(i) => i.returning.as_ref().map(|r| (object_last(&i.table_name), r.clone())),
+            Statement::Update { returning: Some(r), table, .. } => match &table.relation {
+                TableFactor::Table { name, .. } => Some((object_last(name), r.clone())),
+                _ => None,
+            },
+            Statement::Delete(d) => d.returning.as_ref().map(|r| (sql::referenced_tables(&st).first().cloned().unwrap_or_default(), r.clone())),
+            _ => None,
+        };
+        if let Some((table, items)) = returning {
+            let view = self.view().await?;
+            let tx = TxStore::new(view);
+            let cols = returning_columns(&tx, &table, &items)?;
+            return Ok(Some(cols.into_iter().map(|(n, t, _)| (n, t)).collect()));
+        }
         match &st {
             Statement::Query(_) => {}
             Statement::ShowVariable { variable } => {
@@ -350,7 +417,7 @@ impl Session {
         let view = self.view().await?;
         let mut tx = TxStore::new(view);
         match exec_data(&self.engine, &mut tx, &st, false).await {
-            Ok(Output::Rows(r)) => Ok(Some(r.cols)),
+            Ok(Output::Rows(r)) | Ok(Output::RowsTag(r, _)) => Ok(Some(r.cols)),
             Ok(_) => Ok(None),
             Err(e) => Err(e),
         }
@@ -450,9 +517,51 @@ fn projection_types(stmt: &Statement, tx: &TxStore) -> Option<Vec<Option<String>
     Some(out)
 }
 
+/// Output column names as Postgres derives them: alias, else the column name, else the
+/// function name (count, max, ...), else "?column?". GlueSQL's own labels keep quotes
+/// for quoted identifiers ("ID" instead of ID), which breaks lookups by name in JDBC.
+fn pg_labels(stmt: &Statement, tx: &TxStore) -> Option<Vec<String>> {
+    use sqlparser::ast::SelectItem;
+    let Statement::Query(q) = stmt else { return None };
+    let SetExpr::Select(sel) = &*q.body else { return None };
+    fn expr_label(e: &Expr) -> String {
+        match e {
+            Expr::Identifier(i) => i.value.clone(),
+            Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.clone()).unwrap_or_default(),
+            Expr::Function(f) => f.name.0.last().map(|i| i.value.to_lowercase()).unwrap_or_default(),
+            Expr::Cast { expr, .. } | Expr::Nested(expr) => expr_label(expr),
+            Expr::Value(SqlValue::Boolean(_)) => "bool".into(),
+            _ => "?column?".into(),
+        }
+    }
+    let mut out = Vec::new();
+    for item in &sel.projection {
+        match item {
+            SelectItem::UnnamedExpr(e) => out.push(expr_label(e)),
+            SelectItem::ExprWithAlias { alias, .. } => out.push(alias.value.clone()),
+            SelectItem::Wildcard(_) => {
+                for twj in &sel.from {
+                    let mut rels = vec![&twj.relation];
+                    rels.extend(twj.joins.iter().map(|j| &j.relation));
+                    for r in rels {
+                        let TableFactor::Table { name, .. } = r else { return None };
+                        out.extend(tx.table(&object_last(name))?.schema.column_defs.as_ref()?.iter().map(|d| d.name.clone()));
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(..) => return None,
+        }
+    }
+    Some(out)
+}
+
 fn payload_to_output(p: Payload, tables: &[String], tx: &TxStore, stmt: Option<&Statement>) -> Output {
     match p {
         Payload::Select { labels, rows } => {
+            let labels = match stmt.and_then(|s| pg_labels(s, tx)) {
+                Some(l) if l.len() == labels.len() => l,
+                _ => labels,
+            };
             let proj = stmt.and_then(|s| projection_types(s, tx)).filter(|v| v.len() == labels.len());
             let cols = labels
                 .iter()
@@ -518,6 +627,14 @@ async fn exec_data(engine: &Engine, tx: &mut TxStore, stmt: &Statement, explicit
     let mut owned;
     let stmt = if matches!(stmt, S::Query(_) | S::Insert(_) | S::Update { .. } | S::Delete(_)) {
         owned = stmt.clone();
+        if let S::Insert(ins) = &mut owned {
+            if ins.columns.is_empty() {
+                let t = object_last(&ins.table_name);
+                if let Some(defs) = tx.table(&t).and_then(|t| t.schema.column_defs.clone()) {
+                    ins.columns = defs.iter().map(|d| Ident::with_quote('"', d.name.clone())).collect();
+                }
+            }
+        }
         let is_ts = |c: &str| {
             tables.iter().any(|t| {
                 tx.table(t)
@@ -640,15 +757,89 @@ async fn exec_data(engine: &Engine, tx: &mut TxStore, stmt: &Statement, explicit
             Ok(cmd("TRUNCATE TABLE"))
         }
         S::Insert(ins) => {
-            if ins.returning.is_some() {
-                return Err(PgErr::new("0A000", "INSERT ... RETURNING is not supported by pgs3"));
-            }
             let mut ins = ins.clone();
+            let returning = ins.returning.take();
             fill_serials(engine, tx, &mut ins).await?;
+            let table = object_last(&ins.table_name);
             let before = tx.ops.len();
             let p = glue(tx, &S::Insert(ins))?;
             check_unique_applied(&tx.work, &tx.ops[before..]).map_err(|m| PgErr::new("23505", m))?;
-            Ok(payload_to_output(p, &tables, tx, None))
+            match returning {
+                Some(items) => {
+                    let rows = written_rows(tx, before, &table);
+                    Ok(Output::RowsTag(returning_rows(tx, &table, &items, rows)?, "INSERT 0"))
+                }
+                None => Ok(payload_to_output(p, &tables, tx, None)),
+            }
+        }
+        S::Update { returning: Some(items), .. } | S::Delete(sqlparser::ast::Delete { returning: Some(items), .. }) => {
+            let items = items.clone();
+            let mut st = stmt.clone();
+            let (table, tag) = match &mut st {
+                S::Update { returning, table, .. } => {
+                    *returning = None;
+                    let TableFactor::Table { name, .. } = &table.relation else {
+                        return Err(PgErr::new("0A000", "UPDATE ... RETURNING needs a plain table"));
+                    };
+                    (object_last(name), "UPDATE")
+                }
+                S::Delete(d) => {
+                    d.returning = None;
+                    (tables.first().cloned().unwrap_or_default(), "DELETE")
+                }
+                _ => unreachable!(),
+            };
+            let old = tx.table(&table).map(|t| t.rows.clone());
+            let before = tx.ops.len();
+            glue(tx, &st)?;
+            if tag == "UPDATE" {
+                check_unique_applied(&tx.work, &tx.ops[before..]).map_err(|m| PgErr::new("23505", m))?;
+            }
+            let rows = if tag == "DELETE" {
+                let old = old.unwrap_or_default();
+                tx.ops[before..]
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Del { table: t, key } if *t == table => old.get(key).map(|r| (**r).clone()),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                written_rows(tx, before, &table)
+            };
+            Ok(Output::RowsTag(returning_rows(tx, &table, &items, rows)?, tag))
+        }
+        S::Query(q) if count_over_position(q).is_some() => {
+            // `count(*) over ()`: total row count before LIMIT/OFFSET, repeated on every
+            // row (querydsl paging). GlueSQL has no window functions, so compute it.
+            let pos = count_over_position(q).unwrap();
+            let mut q2: Query = (**q).clone();
+            let SetExpr::Select(sel) = &mut *q2.body else { unreachable!() };
+            let label = match sel.projection.remove(pos) {
+                sqlparser::ast::SelectItem::ExprWithAlias { alias, .. } => alias.value,
+                _ => "count".to_owned(),
+            };
+            let mut all = q2.clone();
+            all.limit = None;
+            all.offset = None;
+            all.order_by = None;
+            let total = match glue(tx, &S::Query(Box::new(all)))? {
+                Payload::Select { rows, .. } => rows.len() as i64,
+                _ => 0,
+            };
+            let st = S::Query(Box::new(q2));
+            let p = glue(tx, &st)?;
+            let out = payload_to_output(p, &tables, tx, Some(&st));
+            Ok(match out {
+                Output::Rows(mut r) => {
+                    r.cols.insert(pos, (label, Type::INT8));
+                    for row in r.rows.iter_mut() {
+                        row.insert(pos, Value::I64(total));
+                    }
+                    Output::Rows(r)
+                }
+                o => o,
+            })
         }
         S::Query(q) if !q.locks.is_empty() => {
             let mut q2: Query = (**q).clone();
@@ -756,6 +947,77 @@ async fn fill_serials(engine: &Engine, tx: &mut TxStore, ins: &mut sqlparser::as
         }
     }
     Ok(())
+}
+
+/// Full rows this statement put into `table` (ops recorded since `before`).
+fn written_rows(tx: &TxStore, before: usize, table: &str) -> Vec<Vec<Value>> {
+    tx.ops[before..]
+        .iter()
+        .filter_map(|op| match op {
+            Op::Put { table: t, row, .. } if t == table => Some(row.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Project RETURNING items (columns, aliases, *) out of full table rows.
+fn returning_rows(tx: &TxStore, table: &str, items: &[sqlparser::ast::SelectItem], rows: Vec<Vec<Value>>) -> Result<Rows, PgErr> {
+    let cols = returning_columns(tx, table, items)?;
+    let rows = rows.into_iter().map(|r| cols.iter().map(|(_, _, i)| r.get(*i).cloned().unwrap_or(Value::Null)).collect()).collect();
+    Ok(Rows { cols: cols.into_iter().map(|(n, t, _)| (n, t)).collect(), rows })
+}
+
+/// (label, type, column index) for each RETURNING item.
+pub fn returning_columns(tx: &TxStore, table: &str, items: &[sqlparser::ast::SelectItem]) -> Result<Vec<(String, Type, usize)>, PgErr> {
+    use sqlparser::ast::SelectItem;
+    let t = tx.table(table).ok_or_else(|| PgErr::new("42P01", format!("relation \"{table}\" does not exist")))?;
+    let defs = t.schema.column_defs.clone().unwrap_or_default();
+    let ty = |c: &str| t.meta.pg_cols.get(c).map(|p| pg_type(&p.type_name)).unwrap_or(Type::TEXT);
+    let find = |c: &str| defs.iter().position(|d| d.name == c).ok_or_else(|| PgErr::new("42703", format!("column \"{c}\" does not exist")));
+    let col_of = |e: &Expr| -> Result<String, PgErr> {
+        match e {
+            Expr::Identifier(i) => Ok(i.value.clone()),
+            Expr::CompoundIdentifier(p) => Ok(p.last().map(|i| i.value.clone()).unwrap_or_default()),
+            other => Err(PgErr::new("0A000", format!("RETURNING {other} is not supported by pgs3 (columns only)"))),
+        }
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                for (i, d) in defs.iter().enumerate() {
+                    out.push((d.name.clone(), ty(&d.name), i));
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                let c = col_of(e)?;
+                out.push((c.clone(), ty(&c), find(&c)?));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let c = col_of(expr)?;
+                out.push((alias.value.clone(), ty(&c), find(&c)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Index of a `count(*) over ()` item in a simple SELECT's projection.
+fn count_over_position(q: &Query) -> Option<usize> {
+    use sqlparser::ast::{SelectItem, WindowType};
+    let SetExpr::Select(sel) = &*q.body else { return None };
+    sel.projection.iter().position(|item| {
+        let e = match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+            _ => return false,
+        };
+        let Expr::Function(f) = e else { return false };
+        let empty_window = match &f.over {
+            Some(WindowType::WindowSpec(w)) => w.partition_by.is_empty() && w.order_by.is_empty() && w.window_frame.is_none(),
+            _ => false,
+        };
+        empty_window && f.name.to_string().eq_ignore_ascii_case("count")
+    })
 }
 
 /// A GlueSQL value as a SQL literal expression (for INSERT ... SELECT rewriting).

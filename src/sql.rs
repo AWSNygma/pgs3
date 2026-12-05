@@ -46,8 +46,62 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>, String> {
     let mut stmts = Parser::new(&DIALECT).with_tokens_with_locations(toks).parse_statements().map_err(|e| e.to_string())?;
     for s in stmts.iter_mut() {
         rewrite_comma_joins(s);
+        rewrite_intervals(s);
+        strip_nulls_ordering(s);
     }
     Ok(stmts)
+}
+
+/// Postgres accepts `interval '-315 seconds'` (unit inside the string). GlueSQL wants the
+/// unit as a keyword: rewrite to `INTERVAL '-315' SECOND`.
+fn rewrite_intervals(stmt: &mut Statement) {
+    use sqlparser::ast::{DateTimeField as F, Interval};
+    let _ = sqlparser::ast::visit_expressions_mut(stmt, |e| {
+        if let Expr::Interval(Interval { value, leading_field: None, last_field: None, .. }) = e {
+            if let Expr::Value(SqlValue::SingleQuotedString(text)) = value.as_ref() {
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                if parts.len() == 2 {
+                    let unit = match parts[1].to_ascii_lowercase().trim_end_matches('s') {
+                        "second" | "sec" => Some(F::Second),
+                        "minute" | "min" => Some(F::Minute),
+                        "hour" => Some(F::Hour),
+                        "day" => Some(F::Day),
+                        "month" | "mon" => Some(F::Month),
+                        "year" => Some(F::Year),
+                        _ => None,
+                    };
+                    if let Some(unit) = unit {
+                        *e = Expr::Interval(Interval {
+                            value: Box::new(Expr::Value(SqlValue::SingleQuotedString(parts[0].to_owned()))),
+                            leading_field: Some(unit),
+                            leading_precision: None,
+                            last_field: None,
+                            fractional_seconds_precision: None,
+                        });
+                    }
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// GlueSQL rejects NULLS FIRST/LAST. Drop it; Postgres's defaults (NULLS LAST for ASC,
+/// NULLS FIRST for DESC) are what querydsl/Active Objects ask for in practice.
+fn strip_nulls_ordering(stmt: &mut Statement) {
+    struct V;
+    impl sqlparser::ast::VisitorMut for V {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &mut sqlparser::ast::Query) -> ControlFlow<()> {
+            if let Some(ob) = q.order_by.as_mut() {
+                for e in ob.exprs.iter_mut() {
+                    e.nulls_first = None;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = sqlparser::ast::VisitMut::visit(stmt, &mut V);
 }
 
 /// `FROM a, b WHERE ...` → `FROM a JOIN b ON TRUE WHERE ...` (GlueSQL lacks implicit joins).

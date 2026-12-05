@@ -5,8 +5,9 @@ set -uo pipefail
 cd "${0:A:h}/.."
 export AWS_REGION=${AWS_REGION:-us-east-1} AWS_PAGER=""
 source .local/aws-state.env
-[[ -n "${INST_A:-}${INST_B:-}" ]] && aws ec2 terminate-instances --instance-ids ${INST_A:-} ${INST_B:-} >/dev/null \
-  && aws ec2 wait instance-terminated --instance-ids ${INST_A:-} ${INST_B:-}
+INSTS=(${INST_A:-} ${INST_B:-} ${INST_J:-})
+(( ${#INSTS} )) && aws ec2 terminate-instances --instance-ids $INSTS >/dev/null \
+  && aws ec2 wait instance-terminated --instance-ids $INSTS
 EPS=(${EP_S3:-} ${EP_SSM:-} ${EP_SSMMESSAGES:-} ${EP_EC2MESSAGES:-})
 if (( ${#EPS} )); then
   aws ec2 delete-vpc-endpoints --vpc-endpoint-ids $EPS >/dev/null

@@ -253,6 +253,104 @@ pub struct EngineStats {
 const RECENT_KEEP: usize = 50_000;
 const SEQ_BLOCK: i64 = 100;
 
+/// Row locks among transactions on this proxy, held from first write until commit or
+/// rollback, so local writers wait for each other like Postgres instead of failing with
+/// 40001. Writers on different proxies still resolve optimistically at commit.
+#[derive(Default)]
+pub struct LockTable {
+    held: Mutex<HashMap<(String, Key), u64>>,
+    by_txn: Mutex<HashMap<u64, Vec<(String, Key)>>>,
+    waits_for: Mutex<HashMap<u64, u64>>,
+    released: tokio::sync::Notify,
+    pub waits: AtomicU64,
+    pub deadlocks: AtomicU64,
+}
+
+pub enum LockWait {
+    Acquired,
+    Deadlock,
+    Timeout,
+}
+
+impl LockTable {
+    /// Take all `keys` for `txn`, or return the first other transaction holding one.
+    pub fn try_acquire(&self, txn: u64, keys: &[(String, Key)]) -> Result<(), u64> {
+        let mut held = self.held.lock().unwrap();
+        if let Some(h) = keys.iter().find_map(|k| held.get(k).copied().filter(|h| *h != txn)) {
+            return Err(h);
+        }
+        let mut by = self.by_txn.lock().unwrap();
+        let mine = by.entry(txn).or_default();
+        for k in keys {
+            if held.insert(k.clone(), txn).is_none() {
+                mine.push(k.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn release(&self, txn: u64) {
+        let keys = self.by_txn.lock().unwrap().remove(&txn).unwrap_or_default();
+        if !keys.is_empty() {
+            let mut held = self.held.lock().unwrap();
+            for k in keys {
+                if held.get(&k) == Some(&txn) {
+                    held.remove(&k);
+                }
+            }
+        }
+        self.waits_for.lock().unwrap().remove(&txn);
+        self.released.notify_waiters();
+    }
+
+    fn holds_any(&self, txn: u64) -> bool {
+        self.by_txn.lock().unwrap().get(&txn).map(|v| !v.is_empty()).unwrap_or(false)
+    }
+
+    /// Wait until `holder` releases its locks. Detects wait cycles (deadlock).
+    pub async fn wait_for(&self, txn: u64, holder: u64, timeout: Duration) -> LockWait {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut w = self.waits_for.lock().unwrap();
+            let mut cur = holder;
+            for _ in 0..64 {
+                if cur == txn {
+                    self.deadlocks.fetch_add(1, Ordering::Relaxed);
+                    return LockWait::Deadlock;
+                }
+                match w.get(&cur) {
+                    Some(n) => cur = *n,
+                    None => break,
+                }
+            }
+            w.insert(txn, holder);
+        }
+        let deadline = Instant::now() + timeout;
+        let result = loop {
+            let notified = self.released.notified();
+            if !self.holds_any(holder) {
+                break LockWait::Acquired;
+            }
+            if Instant::now() >= deadline {
+                break LockWait::Timeout;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(200), notified).await;
+        };
+        self.waits_for.lock().unwrap().remove(&txn);
+        result
+    }
+}
+
+/// Row keys written by `ops`, for locking.
+pub fn write_keys(ops: &[Op]) -> Vec<(String, Key)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Put { table, key, .. } | Op::Del { table, key } => Some((table.clone(), key.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct Engine {
     pub store: Arc<ObjStore>,
     pub proxy_id: String,
@@ -266,6 +364,8 @@ pub struct Engine {
     /// Number of log versions to probe per refresh (0 = always LIST).
     probe_window: u64,
     commit_tx: tokio::sync::mpsc::UnboundedSender<Pending>,
+    pub locks: LockTable,
+    next_txn: AtomicU64,
     pub stats: EngineStats,
 }
 
@@ -317,12 +417,18 @@ impl Engine {
             freshness,
             probe_window: std::env::var("PGS3_PROBE_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
             commit_tx,
+            locks: LockTable::default(),
+            next_txn: AtomicU64::new(1),
             stats: EngineStats::default(),
         });
         engine.load_checkpoint().await?;
         engine.refresh().await?;
         tokio::spawn(Self::committer(engine.clone(), commit_rx));
         Ok(engine)
+    }
+
+    pub fn new_txn_id(&self) -> u64 {
+        self.next_txn.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> Arc<DbState> {

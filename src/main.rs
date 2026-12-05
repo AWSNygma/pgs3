@@ -44,6 +44,8 @@ pub fn stats_rows(e: &Engine) -> Rows {
         ("rebases", s.rebases.load(Ordering::Relaxed).to_string()),
         ("aborts_conflict", s.aborts_conflict.load(Ordering::Relaxed).to_string()),
         ("aborts_unique", s.aborts_unique.load(Ordering::Relaxed).to_string()),
+        ("lock_waits", e.locks.waits.load(Ordering::Relaxed).to_string()),
+        ("deadlocks", e.locks.deadlocks.load(Ordering::Relaxed).to_string()),
         ("avg_commit_ms", format!("{avg_commit_ms:.2}")),
         ("max_commit_ms", format!("{:.2}", s.commit_us_max.load(Ordering::Relaxed) as f64 / 1000.0)),
         ("refreshes", s.refreshes.load(Ordering::Relaxed).to_string()),

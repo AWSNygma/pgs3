@@ -74,6 +74,7 @@ struct CachedResult {
     sql: Arc<String>,
     params: Vec<Option<Bytes>>,
     rows: Rows,
+    tag: Option<&'static str>,
 }
 
 pub struct Conn {
@@ -247,6 +248,16 @@ fn encode_typed(enc: &mut DataRowEncoder, v: &Value, ty: &Type, f: FieldFormat, 
     }
 }
 
+fn tagged(resp: Response, tag: Option<&str>) -> Response {
+    match (resp, tag) {
+        (Response::Query(mut q), Some(t)) => {
+            q.set_command_tag(t);
+            Response::Query(q)
+        }
+        (r, _) => r,
+    }
+}
+
 fn query_response(rows: Rows, fixed: Option<&Vec<(String, Type)>>, fmt: &dyn Fn(usize) -> FieldFormat) -> Response {
     let cols: Vec<(String, Type)> = match fixed {
         Some(f) if f.len() == rows.cols.len() => f.clone(),
@@ -275,6 +286,7 @@ fn query_response(rows: Rows, fixed: Option<&Vec<(String, Type)>>, fmt: &dyn Fn(
 fn to_response(out: Output, fixed: Option<&Vec<(String, Type)>>, fmt: &dyn Fn(usize) -> FieldFormat) -> Response {
     match out {
         Output::Rows(r) => query_response(r, fixed, fmt),
+        Output::RowsTag(r, tag) => tagged(query_response(r, fixed, fmt), Some(tag)),
         Output::Command { tag, rows } => {
             let mut t = Tag::new(&tag);
             if tag == "INSERT" {
@@ -360,8 +372,15 @@ fn returns_rows(sql: &str) -> bool {
     if crate::catalog::try_answer(sql, &Default::default(), "", "").is_some() {
         return true;
     }
+    use sqlparser::ast::Statement as S;
     match sql::parse(sql) {
-        Ok(s) if s.len() == 1 => matches!(s[0], sqlparser::ast::Statement::Query(_) | sqlparser::ast::Statement::ShowVariable { .. }),
+        Ok(s) if s.len() == 1 => match &s[0] {
+            S::Query(_) | S::ShowVariable { .. } => true,
+            S::Insert(i) => i.returning.is_some(),
+            S::Update { returning, .. } => returning.is_some(),
+            S::Delete(d) => d.returning.is_some(),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -483,8 +502,9 @@ impl ExtendedQueryHandler for Conn {
         let mut g = self.session(client).await;
         let mut res = g.as_mut().unwrap().run(&sql, &params).await;
         drop(g);
-        let rows = match res.pop() {
-            Some(Ok(Output::Rows(r))) => r,
+        let (rows, tag) = match res.pop() {
+            Some(Ok(Output::Rows(r))) => (r, None),
+            Some(Ok(Output::RowsTag(r, t))) => (r, Some(t)),
             Some(Err(e)) => return Err(pg_error(e)),
             _ => return Ok(DescribePortalResponse::new(vec![])),
         };
@@ -500,7 +520,7 @@ impl ExtendedQueryHandler for Conn {
             .collect();
         self.portal_cache.lock().unwrap().insert(
             portal.name.clone(),
-            CachedResult { sql, params: portal.parameters.clone(), rows: Rows { cols, rows: rows.rows } },
+            CachedResult { sql, params: portal.parameters.clone(), rows: Rows { cols, rows: rows.rows }, tag },
         );
         Ok(DescribePortalResponse::new(fields))
     }
@@ -517,12 +537,12 @@ impl ExtendedQueryHandler for Conn {
         let cached = {
             let mut pc = self.portal_cache.lock().unwrap();
             match pc.remove(&portal.name) {
-                Some(c) if c.sql == sql && c.params == portal.parameters => Some(c.rows),
+                Some(c) if c.sql == sql && c.params == portal.parameters => Some((c.rows, c.tag)),
                 _ => None,
             }
         };
-        if let Some(rows) = cached {
-            return Ok(query_response(rows, None, &fmt));
+        if let Some((rows, tag)) = cached {
+            return Ok(tagged(query_response(rows, None, &fmt), tag));
         }
         let params = decode_params(portal).map_err(pg_error)?;
         let mut g = self.session(client).await;

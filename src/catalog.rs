@@ -428,6 +428,13 @@ pub fn try_answer_params(sql: &str, params: &[Option<String>], st: &DbState, db:
     if !lower.contains("pg_catalog") && !lower.contains("information_schema") && !lower.contains("pg_type") && !lower.contains("pg_database") {
         return None;
     }
+    if let Some(rel) = capture(sql, r"(?i)select\s+reltuples\s+from\s+pg_catalog\.pg_class\s+where\s+relname\s*=\s*'([^']*)'") {
+        let n = st.tables.get(&rel).map(|t| t.rows.len() as f32).unwrap_or(0.0);
+        return Some(Ok(one("reltuples", Type::FLOAT4, Value::F32(n))));
+    }
+    if lower.contains("collation_name") && lower.contains("information_schema.columns") {
+        return Some(Ok(one("collation_name", Type::TEXT, s("DEFAULT"))));
+    }
     if lower.contains("from pg_catalog.pg_type") && lower.contains("typname") {
         return Some(Ok(pg_type_lookup(sql, params)));
     }

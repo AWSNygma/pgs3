@@ -1,3 +1,7 @@
 target/
 .local/
 bin/
+e2e/node_modules/
+e2e/out/
+e2e/out-aws/
+e2e/license.txt

@@ -131,7 +131,7 @@ proxy in PUTs and $0.29/hour in GETs, before storage. Most GETs are freshness pr
 - Log entries are never garbage-collected (checkpoints make startup fast, not storage small).
 - Catalog support is the pgjdbc `DatabaseMetaData` query set plus a few functions; `psql \d`
   does not work. Other drivers' catalog queries return `0A000` and are logged.
-- Not supported: `INSERT ... RETURNING`, `ON CONFLICT`, `UNION`, window functions, COPY,
+- Not supported: `ON CONFLICT`, `UNION`, window functions other than `count(*) over ()`, COPY,
   foreign key enforcement, CHECK constraints, varchar length enforcement, TLS.
 - Auth is a single shared cleartext password (no TLS): fine for a test rig, not for a network.
 
@@ -161,3 +161,41 @@ The workload ran on the AZ-a instance against both proxies (8 JDBC threads, 60 s
 Reads cost about three S3 GET round trips per statement (freshness probe), and a commit
 costs a PUT plus a probe. That is the floor for this design: tens of milliseconds per
 statement, versus well under 1 ms for Postgres in the same AZ.
+
+## Jira 11.3.7 on AWS through the proxies
+
+Everything runs inside the private VPC: a t4g.2xlarge Jira host in us-east-1a (Docker,
+images loaded from the bucket) pointed at proxy A, Playwright on the same host for UI
+tests, both proxies on one S3 prefix. `scripts/aws-jira-up.sh` launches it;
+`scripts/e2e-bg.sh <script>` runs a test script there via SSM.
+
+Setup wizard (`e2e/setup.mjs`) completed: default data import, Atlassian's published
+3-hour Data Center timebomb license, admin account, mail settings, dashboard.
+
+Functional suite (`e2e/functional.mjs`, REST over a logged-in browser session because Jira 11
+disables basic auth): **27/27 passed**
+
+- users and groups (with WebSudo), create Scrum project from template
+- create 20 issues, read back (quotes, unicode, labels, priority), edit with changelog
+- comments (add/edit/delete), workflow transitions, worklog, issue links, attachment
+  upload/download, watchers
+- agile: board, sprint create/start, add issues, rank
+- JQL search (Lucene index): project, status, labels, `sprint in openSprints()`
+- 10 parallel issue creates (unique keys) + 10 parallel comments on one issue
+- delete issue
+- UI: dashboard 0.6 s, issue view 2.4 s, issue navigator 2.9 s, backlog 1.9 s, active sprint
+  1.6 s, project settings 1.0 s, add a comment in the editor
+
+Failover: proxy A stopped, Jira restarted against proxy B (us-east-1b). All 29 issues,
+comments, edits and the active sprint were present; after a reindex JQL matched; new issues
+could be created and transitioned. **5/5 passed.** Proxy A was then restarted, loaded
+checkpoint 23500 and caught up.
+
+Speed: REST issue create p50 3.6 s (each create is dozens of statements, each a few S3
+round trips). Jira first boot on an empty database took ~9 minutes, restart ~5 minutes.
+
+Proxy changes needed for Jira beyond the boot: `INSERT/UPDATE/DELETE ... RETURNING`,
+`count(*) over ()`, Postgres column labels for quoted identifiers, `interval '-315 seconds'`,
+`ORDER BY ... NULLS FIRST/LAST` (ignored), `pg_class.reltuples`, `information_schema`
+collation lookup, and local row locks so concurrent transactions on one proxy wait for each
+other like Postgres instead of failing with 40001. Cross-proxy conflicts still fail with 40001.
